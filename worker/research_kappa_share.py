@@ -103,6 +103,46 @@ def interior_anchor(spans):
     return x+.5, z+.5
 
 
+def draw_room_markers(inner, rooms, landmarks, matches):
+    """Put room labels inside footprints; no label anchor represents an in-game point."""
+    room_rules = {}
+    for match in matches:
+        for index in match['rooms']:
+            room_rules.setdefault(index, set()).add(match['rule'])
+    roles = {'spawn': ('生', '出生房', '#133c33', '#9cf4d4'),
+             'extraction': ('撤', '撤离房', '#49341a', '#ffdb91')}
+    for mark in landmarks:
+        index, kind = mark['room'], mark['kind']
+        spans = rooms[index]['spans']
+        if not spans:
+            continue  # A room identity alone does not justify placing a label off its footprint.
+        x, z = interior_anchor(spans)
+        g = element(inner, 'g', transform=f'translate({x} {z})', data_room=index,
+                    data_kind=kind, data_precision=mark['precision'])
+        rules = room_rules.get(index, ())
+        if kind == 'tile':
+            tile = mark['tile']
+            g.set('data-tile', str(tile))
+            glyph = str(tile)
+            title = f'板块 {tile}'
+            if rules:
+                title += ' · ' + '、'.join(RULE_NAMES[rule] for rule in RULE_NAMES if rule in rules)
+            body, border = ('#48124e', '#ff83ee') if rules else ('#18243a', '#d5e7fa')
+        else:
+            glyph, title, body, border = roles[kind]
+            title += '（房间级，具体点位未核验）'
+        element(g, 'title', title)
+        if rules:
+            element(g, 'circle', r=8, fill='none', stroke='#ff83ee', stroke_width=1.6,
+                    **{'class': 'marker-pulse', 'data_motion': 'pulse', 'opacity': 0})
+        element(g, 'circle', r=8, fill=body, stroke='#180c24', stroke_width=2.8)
+        element(g, 'circle', r=7.4, fill='none', stroke=border, stroke_width=1.6)
+        if rules:
+            element(g, 'circle', r=5.5, fill='none', stroke=border, stroke_width=.7)
+        element(g, 'text', glyph, x=0, y=0, fill='#ffffff', font_size=8, font_weight=800,
+                text_anchor='middle', dominant_baseline='central')
+
+
 def band_color(t):
     rgb = hls_to_rgb((220 - 200*t)/360, .53 + .20*t, .74)
     return '#' + ''.join(f'{round(c*255):02x}' for c in rgb)
@@ -127,10 +167,19 @@ def build(projection, seams, *, navigation_supplement=False, layout=None):
     svg = ET.Element('svg', {'xmlns':'http://www.w3.org/2000/svg','id':'share-map',
                              'viewBox':f'0 0 {width} {height}', 'role':'img',
                              'aria-labelledby':'map-title map-desc', 'font-family':'system-ui, Microsoft YaHei, sans-serif'})
-    element(svg,'title','Kappa 全图与高度图例',id='map-title')
-    element(svg,'desc','碰撞面候选俯视图。紫色圆标标注命中板块；图例从高到低。',id='map-desc')
+    landmarks = layout.get('room_landmarks') if layout is not None else None
+    is_ur = layout is not None and layout.get('node') == 'ClanNode16' and layout.get('arbitration') is True
+    name = 'Ur 仲裁' if is_ur else 'Kappa'
+    legend_caption = ('1 / 7 / 8：板块　生 / 撤：出生房 / 撤离房（非确切点）'
+                      '　' + ('' if is_ur else '双环：规则命中　') + '空心点：接缝采样')
+    if landmarks is not None:
+        svg.set('data-landmark-evidence', 'room_identity_v1')
+    element(svg,'title',f'{name} 全图与高度图例',id='map-title')
+    description = ('碰撞面候选俯视图，非可通行图。' + legend_caption + '。图例从高到低。'
+                   if landmarks is not None else '碰撞面候选俯视图。紫色圆标标注命中板块；图例从高到低。')
+    element(svg,'desc',description,id='map-desc')
     element(svg,'rect',width=width,height=height,fill='#111b2b')
-    element(svg,'text','KAPPA / 全局地形候选',x=26,y=37,fill='#edf3ff',font_size=27,font_weight=700)
+    element(svg,'text',f'{name.upper()} / 全局地形候选',x=26,y=37,fill='#edf3ff',font_size=27,font_weight=700)
     element(svg,'text','X/Z 俯视 · 相对高度 · 研究预览，非可通行图',x=26,y=66,fill='#b9c9dd',font_size=17)
     element(svg,'rect',x=18,y=map_top,width=964,height=map_height,rx=10,fill='#0e1624',stroke='#40546d')
     inner = element(svg,'svg',x=25,y=map_top+7,width=950,height=map_height-14,viewBox=original.get('viewBox'))
@@ -145,27 +194,32 @@ def build(projection, seams, *, navigation_supplement=False, layout=None):
     for old in original.find("g[@id='seam-markers']"):
         element(inner,'circle',cx=old.get('cx'),cy=old.get('cy'),r=1.7,fill='#0e1624',stroke='#c2d8f0',stroke_width=.65)
     active_rules = set()
-    for old in original.find("g[@id='highlights']"):
-        rules = old.get('data-rules').split()
-        active_rules.update(rules)
-        names = '、'.join(RULE_NAMES[r] for r in RULE_NAMES if r in rules)
-        index = int(old.get('data-highlight'))
-        room = projection['rooms'][index]
-        x, z = interior_anchor(room['spans'])
-        tile = {'GrnIntermediateOne': '1', 'GrnIntermediateSeven': '7', 'GrnIntermediateEight': '8'}[room['asset']]
-        g = element(inner,'g',transform=f'translate({x} {z})',data_highlight=index,data_tile=tile)
-        element(g,'title',f'{names} · 板块 {tile}')
-        element(g,'circle',r=8,fill='none',stroke='#ff83ee',stroke_width=1.6,**{'class':'marker-pulse','data_motion':'pulse','opacity':0})
-        element(g,'circle',r=8,fill='#48124e',stroke='#180c24',stroke_width=2.8)
-        element(g,'circle',r=7.4,fill='none',stroke='#ff83ee',stroke_width=1.6)
-        element(g,'text',tile,x=0,y=0,fill='#fff',font_size=9,font_weight=800,text_anchor='middle',dominant_baseline='central')
+    if landmarks is not None:
+        draw_room_markers(inner, projection['rooms'], landmarks, layout['matches'])
+    else:
+        # Keep historical fixture exports compatible; they predate the room identity payload.
+        for old in original.find("g[@id='highlights']"):
+            rules = old.get('data-rules').split()
+            active_rules.update(rules)
+            names = '、'.join(RULE_NAMES[r] for r in RULE_NAMES if r in rules)
+            index = int(old.get('data-highlight'))
+            room = projection['rooms'][index]
+            x, z = interior_anchor(room['spans'])
+            tile = {'GrnIntermediateOne': '1', 'GrnIntermediateSeven': '7', 'GrnIntermediateEight': '8'}[room['asset']]
+            g = element(inner,'g',transform=f'translate({x} {z})',data_highlight=index,data_tile=tile)
+            element(g,'title',f'{names} · 板块 {tile}')
+            element(g,'circle',r=8,fill='none',stroke='#ff83ee',stroke_width=1.6,**{'class':'marker-pulse','data_motion':'pulse','opacity':0})
+            element(g,'circle',r=8,fill='#48124e',stroke='#180c24',stroke_width=2.8)
+            element(g,'circle',r=7.4,fill='none',stroke='#ff83ee',stroke_width=1.6)
+            element(g,'text',tile,x=0,y=0,fill='#fff',font_size=9,font_weight=800,text_anchor='middle',dominant_baseline='central')
     element(svg,'text','相对高度',x=26,y=legend_y+18,fill='#edf3ff',font_size=26,font_weight=700)
     element(svg,'rect',x=26,y=legend_y+31,width=948,height=18,rx=7,
             fill='url(#height-scale)' if low != high else band_color(.5))
     for label, x, anchor in (('高',26,'start'),('中',500,'middle'),('低',974,'end')):
         element(svg,'text',label,x=x,y=legend_y+79,fill='#edf3ff',font_size=25,text_anchor=anchor)
     matched_names = '、'.join(RULE_NAMES[r] for r in RULE_NAMES if r in active_rules)
-    marker_label = (f'紫色圆标：{matched_names} / ' if matched_names else '') + '空心点：接缝采样'
+    marker_label = (legend_caption if landmarks is not None else
+                    (f'紫色圆标：{matched_names} / ' if matched_names else '') + '空心点：接缝采样')
     element(svg,'text',marker_label,x=26,y=legend_y+110,fill='#b9c9dd',font_size=20)
     available = {level_for(band) for band, _ in bands}
     buttons = []
@@ -173,7 +227,9 @@ def build(projection, seams, *, navigation_supplement=False, layout=None):
         pressed = 'true' if key == 'all' else 'false'
         disabled = '' if key == 'all' or key in available else ' disabled'
         buttons.append(f'<button type="button" data-level="{key}" aria-pressed="{pressed}"{disabled}>{label}</button>')
-    page = PAGE.replace('@SVG@',ET.tostring(svg,encoding='unicode')).replace('@HEIGHT_BUTTONS@',''.join(buttons))
+    template = (PAGE.replace('Kappa', 'Ur 仲裁').replace('kappa-height-map.png', 'ur-height-map.png')
+                if is_ur else PAGE)
+    page = template.replace('@SVG@',ET.tostring(svg,encoding='unicode')).replace('@HEIGHT_BUTTONS@',''.join(buttons))
     if navigation_supplement:
         page = page.replace('碰撞轮廓尚未与游戏小地图逐项对照', '板块「1」的缺块依据导航三角面补绘，尚未与游戏小地图逐项对照')
         page = page.replace('相对高度 · 研究预览，非可通行图', '相对高度 · 板块 1 含导航候选 · 非可通行图')

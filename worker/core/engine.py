@@ -1,4 +1,4 @@
-"""Offline Kappa topology and rule evaluation; no rendering or alert side effects."""
+"""Offline Kappa and Ur archive topology; no rendering or alert side effects."""
 from contextlib import closing
 from hashlib import sha256
 import json
@@ -10,6 +10,7 @@ from .scan import scan_snapshot, snapshot_windows, stream_windows
 
 ASSETS = Path(__file__).resolve().parents[1] / 'assets'
 GALLEON = 'Grineer/GrineerGalleonDisruption'
+UR_NODE = 'ClanNode16'
 VERTICAL_17 = 'galleon.vertical_17'
 ENDS = (
     ('/Lotus/Levels/GrineerGalleon/GrnIntermediateOne', 0, '/Layer9/GrnPortal12x5m0'),
@@ -20,17 +21,41 @@ DIRECT_78 = 'galleon.direct_78'
 RULE_NAMES = {VERTICAL_17: '【Kappa：竖开17】', DIRECT_78: '【Kappa：任意78】'}
 EIGHT = '/Lotus/Levels/GrineerGalleon/GrnIntermediateEight'
 DIRECT_78_ASSETS = frozenset((ENDS[1][0], EIGHT))
+NUMBERED_TILES = {ENDS[0][0]: 1, ENDS[1][0]: 7, EIGHT: 8}
+# The authored Galleon Disruption catalog lists these under Exits (group 4).
+# They identify a room, not a trigger or a player/extraction coordinate.
+EXIT_ASSETS = frozenset('/Lotus/Levels/GrineerGalleon/' + name
+                        for name in ('GrnExitOne', 'GrnExitThree'))
 
 
-def identify_presets(nodes):
+def identify_room_landmarks(rooms, spawn_assets):
+    """Classify verified room instances without using connection-rule matches."""
+    landmarks = []
+    for room in rooms:
+        asset = room['asset']
+        identity = dict(room=room['index'], precision='room')
+        if asset in NUMBERED_TILES:
+            landmarks.append(dict(identity, kind='tile', tile=NUMBERED_TILES[asset]))
+        elif room['index'] == 0 and room['parent'] is None and asset in spawn_assets:
+            landmarks.append(dict(identity, kind='spawn'))
+        elif asset in EXIT_ASSETS:
+            landmarks.append(dict(identity, kind='extraction'))
+    return landmarks
+
+
+def _connected_ports(nodes):
     occupied = set()
-    matches = []
     for child, room in enumerate(nodes[1:], 1):
-        parent = room['parent']
-        ports = ((parent, room['parent_port']), (child, room['child_port']))
+        ports = ((room['parent'], room['parent_port']), (child, room['child_port']))
         if any(key in occupied for key in ports):
             raise ValueError('Duplicate port connection')
         occupied.update(ports)
+        yield ports
+
+
+def identify_presets(nodes):
+    matches = []
+    for ports in _connected_ports(nodes):
         signature = frozenset((nodes[index]['asset'], port) for index, port in ports)
         if signature == SIGNATURE:
             rule = VERTICAL_17
@@ -38,7 +63,7 @@ def identify_presets(nodes):
             rule = DIRECT_78
         else:
             continue
-        matches.append(dict(rule=rule, name=RULE_NAMES[rule], rooms=[parent, child]))
+        matches.append(dict(rule=rule, name=RULE_NAMES[rule], rooms=[index for index, _ in ports]))
     return matches
 
 
@@ -49,12 +74,12 @@ class Engine:
             raise ValueError('Galleon catalog failed integrity check')
         catalog = json.loads(catalog_bytes)
         self.table = galleon_table(catalog)
+        self.spawn_assets = frozenset(entry['asset'] for entry in self.table['spawns'])
         self.descriptors = {d['path'].removesuffix('.level'): d
                             for d in catalog['candidate_spawn'] + catalog['candidate_tiles']}
         for asset, port, name in ENDS:
             if self.descriptors[asset]['portal_details'][port]['name'] != name:
                 raise ValueError('Verified preset portal identity changed')
-        self.special = json.loads((ASSETS / 'special.json').read_bytes())['nodes']
 
     def assess(self, snapshot, *, cancelled=None):
         return self.assess_record(scan_snapshot(snapshot, cancelled=cancelled))
@@ -63,46 +88,50 @@ class Engine:
         row, = stream_windows(stream, archive=False, cancelled=cancelled)
         return self.assess_record(row)
 
-    def collect_archive(self, snapshot, collect, *, cancelled=None):
-        return self._collect(snapshot_windows(snapshot, archive=True, cancelled=cancelled), collect)
+    def collect_archive(self, snapshot, collect, *, cancelled=None, on_skipped=None):
+        windows = snapshot_windows(snapshot, archive=True, cancelled=cancelled, diagnostics=on_skipped is not None)
+        return self._collect(windows, collect, on_skipped=on_skipped)
 
     def collect_archive_stream(self, stream, collect, *, cancelled=None):
         return self._collect(stream_windows(stream, archive=True, cancelled=cancelled), collect)
 
-    def _collect(self, windows, collect):
+    def _collect(self, windows, collect, *, on_skipped=None):
         """Count identity windows, forwarding compact candidates one at a time."""
         scanned = 0
         with closing(windows):
             for scanned, row in enumerate(windows, 1):
-                if row['status'] == 'identified' and self._scope_status(row) is None:
+                scope = self._scope_status(row, archive=True) if row['status'] == 'identified' else None
+                if row['status'] == 'identified' and scope is None:
                     collect(scanned, row)
+                elif on_skipped is not None:
+                    on_skipped(row, scope)
         return scanned
 
-    def _scope_status(self, row):
-        if row['arbitration']:
-            return 'special_arbitration_pending' if row['node'] in self.special else 'out_of_scope'
-        if row['node'] != 'SolNode177':
+    def _scope_status(self, row, *, archive=False):
+        verified_generator = row['generator'] == GALLEON and row['mode'] in (None, 'MT_ARTIFACT')
+        if row['arbitration'] or row['node'] != 'SolNode177':
             return 'out_of_scope'
-        if row['generator'] != GALLEON or row['mode'] not in (None, 'MT_ARTIFACT'):
+        if not verified_generator:
             return 'unverified_kappa_generator'
         return None
 
-    def assess_record(self, row):
+    def assess_record(self, row, *, archive=False):
         if row['status'] != 'identified':
             return row
         identity = {k: row[k] for k in ('node', 'arbitration', 'generator')}
-        if status := self._scope_status(row):
+        if status := self._scope_status(row, archive=archive):
             return dict(identity, status=status)
         try:
             graph = decode_graph(Bits(unpack(row['code'])), self.table)
-            if len(graph['nodes']) < 2:
+            nodes = graph['nodes']
+            if len(nodes) < 2:
                 raise ValueError('Missing room connections')
-            # One connection per port and reciprocal portal-type checks.
-            matches = identify_presets(graph['nodes'])
+            matches = identify_presets(nodes)
             result = place(dict(graph, code=row['code']), self.descriptors)
         except (ValueError, KeyError, IndexError):
             return dict(identity, status='unverified_layout')
         return dict(identity, status='topology_ready', rooms=result['nodes'],
                     mission_marker=row['mission_marker'], layout_code=row['code'],
                     suffix_bits=graph['suffix_bits'], matches=matches,
-                    highlight_rooms=sorted({room for match in matches for room in match['rooms']}))
+                    highlight_rooms=sorted({room for match in matches for room in match['rooms']}),
+                    room_landmarks=identify_room_landmarks(result['nodes'], self.spawn_assets))

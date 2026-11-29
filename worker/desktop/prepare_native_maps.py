@@ -97,18 +97,49 @@ def band(node):
     return {"height": n(node, "data-band"), "level": level, "paths": paths}
 
 
-def marker(node):
-    attrs(node, "transform data-highlight data-tile")
+def marker_position(node):
     match = re.fullmatch(rf"translate\(({NUMBER}) ({NUMBER})\)", node.attrib["transform"])
     expect(match, "标记只支持 SVG translate(x y)")
-    at = list(map(number, match.groups()))
+    return list(map(number, match.groups()))
+
+
+def check_pulse(node):
+    expect(node.get("data-motion") == "pulse" and node.get("opacity") == "0", "脉冲初态必须不可见")
+
+
+def marker(node):
+    attrs(node, "transform data-highlight data-tile")
     expect([kind(child) for child in node] == ["title", "circle", "circle", "circle", "text"],
            "标记结构与模板约定不符")
     title, pulse, body, ring, label = node
-    expect(pulse.get("data-motion") == "pulse" and pulse.get("opacity") == "0", "脉冲初态必须不可见")
-    return {"at": at, "tile": n(node, "data-tile"), "hit": n(node, "data-highlight"),
+    check_pulse(pulse)
+    return {"at": marker_position(node), "tile": n(node, "data-tile"), "hit": n(node, "data-highlight"),
             "title": (title.text or "").replace(OLD_NAME, NEW_NAME),
             "circles": [circle(body), circle(ring)], "label": text(label)}
+
+
+def room_marker(node):
+    attrs(node, "transform data-room data-kind data-precision data-tile")
+    role = node.attrib["data-kind"]
+    expect(role in {"tile", "spawn", "extraction"} and node.attrib["data-precision"] == "room",
+           "未知的房间标记类型或精度")
+    room = n(node, "data-room")
+    expect(type(room) is int and room >= 0, "无效的房间标记索引")
+    children = [kind(child) for child in node]
+    matched = children == ["title", "circle", "circle", "circle", "circle", "text"]
+    expect((matched and role == "tile") or children == ["title", "circle", "circle", "text"],
+           "房间标记形状不符")
+    if matched:
+        check_pulse(node[1])
+    data = {"at": marker_position(node), "room": room, "kind": role, "precision": "room",
+            "title": node[0].text, "matched": matched,
+            "circles": [circle(shape) for shape in node[2 if matched else 1:-1]], "label": text(node[-1])}
+    if role == "tile":
+        data["tile"] = n(node, "data-tile")
+        expect(data["tile"] in {1, 7, 8} and str(data["tile"]) == data["label"]["value"], "无效的板块编号")
+    else:
+        expect("data-tile" not in node.attrib, "出生房或撤离房不应包含板块编号")
+    return data
 
 
 def stops(defs):
@@ -135,7 +166,9 @@ def extract(sample, template):
     expect(start and end >= start.end(), "缺少地图 SVG")
     root = ET.fromstring(template[start.start():end + len("</svg>")])
     expect(kind(root) == "svg" and root.get("id") == "share-map", "模板中未定位到 share-map")
-    attrs(root, "id viewBox role aria-labelledby font-family")
+    attrs(root, "id viewBox role aria-labelledby font-family data-landmark-evidence")
+    evidence = root.get("data-landmark-evidence")
+    expect(evidence in (None, "room_identity_v1"), "未知的地图标记证据版本")
     expect([kind(child) for child in root] ==
            "title desc rect text text rect svg defs text rect text text text text".split(), "地图海报结构变化")
     title, desc, background, heading, subtitle, frame, inner, defs, *legend = root
@@ -164,6 +197,8 @@ def extract(sample, template):
         elif tag == "circle":
             expect(not markers, "接缝应绘制在标记下方")
             seams.append(circle(child))
+        elif tag == "g" and evidence is not None:
+            markers.append(room_marker(child))
         elif tag == "g" and "data-highlight" in child.attrib:
             markers.append(marker(child))
         else:
@@ -180,7 +215,7 @@ def extract(sample, template):
         title_value = f"{NEW_NAME} 全图与高度图例"
         description = description.replace("标注命中板块", f"标注{NEW_NAME}命中板块")
         header["value"] = f"{NEW_NAME} / 全局地形候选"
-    return {
+    scene = {
         "version": 1, "sample": sample, "title": title_value, "description": description,
         "poster": viewbox(root), "background": color(background.attrib["fill"]),
         "headings": [header, text(subtitle)],
@@ -191,6 +226,9 @@ def extract(sample, template):
         "legend": {"rect": rect(legend[1]), "radius": n(legend[1], "rx"),
                    "stops": gradient_stops, "labels": [text(label) for label in (legend[0], *legend[2:])]},
     }
+    if evidence is not None:
+        scene["landmarkEvidence"] = evidence
+    return scene
 
 
 def main():

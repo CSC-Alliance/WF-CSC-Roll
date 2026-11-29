@@ -1,4 +1,5 @@
 """Single-step polling of an explicitly selected local file into an owned cache."""
+from contextlib import contextmanager
 import errno
 from hashlib import sha256
 from io import RawIOBase
@@ -26,6 +27,48 @@ def check_cancelled(cancelled):
 def is_disk_full(error):
     return (getattr(error, 'errno', None) == errno.ENOSPC
             or getattr(error, 'winerror', None) in (39, 112))
+
+
+@contextmanager
+def _open_source(path):
+    if os.name != 'nt':
+        with path.open('rb', buffering=0) as source:
+            yield source
+        return
+
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+
+    # Do not request write or delete access. Share both so existing writers
+    # and ordinary file rotation continue while a snapshot is being copied.
+    generic_read = 0x80000000
+    share_read, share_write, share_delete = 1, 2, 4
+    open_existing, normal_attributes = 3, 0x80
+    handle = create_file(str(path), generic_read, share_read | share_write | share_delete,
+                         None, open_existing, normal_attributes, None)
+    if handle == wintypes.HANDLE(-1).value:
+        error = ctypes.get_last_error()
+        raise OSError(0, ctypes.FormatError(error).strip(), path, error)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        close_handle(handle)
+        raise
+    try:
+        with os.fdopen(fd, 'rb', buffering=0, closefd=False) as source:
+            yield source
+    finally:
+        os.close(fd)
 
 
 class SnapshotReader(RawIOBase):
@@ -76,6 +119,11 @@ class SnapshotPoller:
         self.classify = classify
         self._lock, self._next, self._previous = Lock(), float('-inf'), None
 
+    @property
+    def verified_sha256(self):
+        """SHA-256 of the last accepted snapshot bytes, not a reread of the source."""
+        return self._previous[1].hex() if self._previous is not None else None
+
     def poll(self):
         if not self._lock.acquire(blocking=False):
             return {'status': 'busy'}
@@ -91,7 +139,7 @@ class SnapshotPoller:
                 raise ValueError('Source is not a regular file')
             key = fingerprint(info)
             previous = self._previous
-            with (self.source.open('rb', buffering=0) as source,
+            with (_open_source(self.source) as source,
                   SnapshotReader(source, info.st_size, previous, self.cancelled) as reader):
                 opened = os.fstat(source.fileno())
                 if not stat.S_ISREG(opened.st_mode) or fingerprint(opened) != key:

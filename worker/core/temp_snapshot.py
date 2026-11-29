@@ -3,11 +3,12 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import stat
+from time import time
 
 from .snapshot import SnapshotPoller
 
 
-_CACHE_NAME = 'WF-CSC-Roll-LogSnapshot-v1'
+_CACHE_NAME = 'WCR-Kappa-LogSnapshot-v1'
 _LEASE_NAME = 'session.lock'
 _SLOT_NAMES = ('snapshot.log', 'snapshot.pending')
 
@@ -62,11 +63,46 @@ def _check(path, valid_mode, *, optional=False):
     return True
 
 
+def _existing_slots(directory):
+    slots = (directory / name for name in _SLOT_NAMES)
+    return [path for path in slots if _check(path, stat.S_ISREG, optional=True)]
+
+
 def _clear_slots(directory):
-    slots = [directory / name for name in _SLOT_NAMES]
-    present = [p for p in slots if _check(p, stat.S_ISREG, optional=True)]
-    for path in present:
+    for path in _existing_slots(directory):
         path.unlink()
+
+
+def purge_expired_snapshots(*, now=None, max_age=24 * 60 * 60):
+    """Remove only inactive application slots older than max_age; preserve the lease."""
+    if os.name != 'nt' or max_age <= 0:
+        return 0
+    import msvcrt
+
+    value = os.environ.get('TEMP')
+    if not value or not Path(value).is_absolute():
+        return 0
+    directory = local_path(Path(value)) / _CACHE_NAME
+    try:
+        if not stat.S_ISDIR(local_stat(directory).st_mode):
+            return 0
+        lease = directory / _LEASE_NAME
+        if not _check(lease, stat.S_ISREG, optional=True):
+            return 0
+        with lease.open('r+b') as stream:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.fstat(stream.fileno()).st_size or not os.path.samestat(os.fstat(stream.fileno()), lease.lstat()):
+                return 0
+            cutoff = (time() if now is None else now) - max_age
+            slots = _existing_slots(directory)
+            removed = 0
+            for path in slots:
+                if _check(path, stat.S_ISREG, optional=True) and path.lstat().st_mtime <= cutoff:
+                    path.unlink()
+                    removed += 1
+            return removed
+    except (OSError, ValueError):
+        return 0  # Busy, missing, or changed paths are left to a subsequent check.
 
 
 @contextmanager
@@ -99,10 +135,16 @@ def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, clas
             or os.path.samestat(local_stat(source.parent), directory.lstat())):
         raise ValueError('Source must be outside the application snapshot directory')
     lease = directory / _LEASE_NAME
-    _check(lease, stat.S_ISREG, optional=True)
+    if not _check(lease, stat.S_ISREG, optional=True) and _existing_slots(directory):
+        # A cooperating first session creates its lease before either slot.
+        # Recheck for that case; otherwise leave pre-existing files alone.
+        if not _check(lease, stat.S_ISREG, optional=True):
+            raise ValueError('Snapshot slots exist without an application lease')
     with lease.open('a+b') as stream:
         stream.seek(0)
         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        if os.fstat(stream.fileno()).st_size != 0:
+            raise ValueError('Expected an empty snapshot lease')
         # An open descriptor holds the lease through all cleanup and parsing.
         # Leave the lease file in place so competing sessions share one lock.
         _clear_slots(directory)
