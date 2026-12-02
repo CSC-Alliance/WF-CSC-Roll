@@ -19,7 +19,7 @@ from xml.etree.ElementTree import ParseError
 # Python's isolated mode (-I) omits the entry script's directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.engine import ASSETS, DIRECT_78, UR_NODE, VERTICAL_17, Engine
+from core.engine import ASSETS, DIRECT_17, DIRECT_74, DIRECT_78, VERTICAL_17, Engine
 from core.snapshot import ScanCancelled, is_disk_full
 from core.temp_snapshot import local_path, local_stat, purge_expired_snapshots, temp_log_session
 from core.updates import LayoutUpdates
@@ -28,7 +28,7 @@ from desktop.prepare_native_maps import extract
 from research_kappa_replay import assemble_layout
 
 
-RULES = (VERTICAL_17, DIRECT_78)
+RULES = (VERTICAL_17, DIRECT_78, DIRECT_17, DIRECT_74)
 # Reviewed Galleon coverage for the Ur archive path. Ordinary Kappa retains
 # its existing schema/catalog compatibility checks.
 UR_ASSET_DIGESTS = (
@@ -114,7 +114,7 @@ def state(event, reason):
     return {'event': event, 'reason': reason}
 
 
-def render_map(layout, collision, navigation, rules):
+def render_map(layout, collision, navigation):
     if layout['node'] != 'SolNode177' or layout['arbitration']:
         raise ValueError('not an ordinary Kappa layout')
     _, projection, seams, page = assemble_layout(layout, collision, navigation, share_map=True)
@@ -126,20 +126,23 @@ def render_map(layout, collision, navigation, rules):
         placements = None  # Optional detail evidence must not suppress a successful base scene.
     if placements is not None:
         scene['meshDetail'] = placements
-    return {'event': 'map', 'map': scene, 'rules': rules,
+    # The caller owns audio settings; always report every matched rule so the
+    # desktop can alert for rounds observed before the user enabled a rule.
+    return {'event': 'map', 'map': scene,
             'matched_rules': [rule for rule in RULES if rule in matched]}
 
 
-def next_event(updates, observed, collision, navigation):
+def next_event(updates, observed, collision, navigation, *, on_decision=None):
     event = updates.poll(enabled_rules=RULES)
     outcome = observed.outcome
     if outcome['status'] in ('snapshot_error', 'disk_full'):
         return state('error', outcome['status'])
     if event and event['event'] == 'layout_updated':
+        if on_decision is not None:
+            matched = {m['rule'] for m in event['layout']['matches']}
+            on_decision({'event': 'decision', 'matched_rules': [r for r in RULES if r in matched]})
         try:
-            alert = event.get('alert')
-            rules = alert.get('rules', [alert['rule']]) if alert else []
-            result = render_map(event['layout'], collision, navigation, rules)
+            result = render_map(event['layout'], collision, navigation)
             result['source_category'] = outcome['source_category']
             return result
         except Exception:
@@ -165,7 +168,8 @@ def watch(poller, args, stopped):
         emit({'event': 'ready'})
     while not stopped.is_set():
         earliest_next = monotonic() + 1.0
-        event = next_event(updates, observed, args.collision, args.navigation)
+        event = next_event(updates, observed, args.collision, args.navigation,
+                           on_decision=lambda decision: None if stopped.is_set() else emit(decision))
         if event and not stopped.is_set():
             if event['event'] == 'map':
                 emit(event)
@@ -277,7 +281,7 @@ def render_archive(source_category, scanned, candidates, engine, args, stopped, 
             reasons.add('insufficient_evidence')
             continue
         try:
-            event = render_map(layout, args.collision, args.navigation, [])
+            event = render_map(layout, args.collision, args.navigation)
         except (ValueError, KeyError, IndexError, ArithmeticError, ParseError):
             # Skip a layout that fails verified projection, not the whole read.
             reasons.add('insufficient_evidence')
@@ -324,7 +328,7 @@ def run(args, engine, *, research=None):
     # 'direct' remains a CLI spelling only. Both watches assess TEMP copies.
     assess = partial(engine.assess, cancelled=stopped.is_set)
     classify = partial(source_category, default, source)
-    with temp_log_session(source, assess, cancelled=stopped.is_set, classify=classify) as poller:
+    with temp_log_session(source, assess, cancelled=stopped.is_set, classify=classify, reuse_prefix=True) as poller:
         watch(poller, args, stopped)
 
 

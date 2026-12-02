@@ -17,11 +17,17 @@ ENDS = (
     ('/Lotus/Levels/GrineerGalleon/GrnIntermediateSeven', 0, 'GrnPortal12x5m0'),
 )
 SIGNATURE = frozenset((asset, port) for asset, port, _ in ENDS)
+DIRECT_17 = 'galleon.direct_17'
+DIRECT_74 = 'galleon.direct_74'
 DIRECT_78 = 'galleon.direct_78'
-RULE_NAMES = {VERTICAL_17: '【Kappa：竖开17】', DIRECT_78: '【Kappa：任意78】'}
+RULE_NAMES = {VERTICAL_17: '【Kappa：竖开17】', DIRECT_17: '【Kappa：任意壹柒】', DIRECT_74: '【Kappa：任意柒肆】',
+              DIRECT_78: '【Kappa：任意78】'}
+DIRECT_17_ASSETS = frozenset(asset for asset, _, _ in ENDS)
 EIGHT = '/Lotus/Levels/GrineerGalleon/GrnIntermediateEight'
+FOUR = '/Lotus/Levels/GrineerGalleon/GrnIntermediateFour'
+DIRECT_74_ASSETS = frozenset((ENDS[1][0], FOUR))
 DIRECT_78_ASSETS = frozenset((ENDS[1][0], EIGHT))
-NUMBERED_TILES = {ENDS[0][0]: 1, ENDS[1][0]: 7, EIGHT: 8}
+NUMBERED_TILES = {ENDS[0][0]: 1, FOUR: 4, ENDS[1][0]: 7, EIGHT: 8}
 # The authored Galleon Disruption catalog lists these under Exits (group 4).
 # They identify a room, not a trigger or a player/extraction coordinate.
 EXIT_ASSETS = frozenset('/Lotus/Levels/GrineerGalleon/' + name
@@ -57,13 +63,17 @@ def identify_presets(nodes):
     matches = []
     for ports in _connected_ports(nodes):
         signature = frozenset((nodes[index]['asset'], port) for index, port in ports)
-        if signature == SIGNATURE:
-            rule = VERTICAL_17
-        elif frozenset(asset for asset, _ in signature) == DIRECT_78_ASSETS:
-            rule = DIRECT_78
+        assets = frozenset(asset for asset, _ in signature)
+        if assets == DIRECT_17_ASSETS:
+            rules = (VERTICAL_17, DIRECT_17) if signature == SIGNATURE else (DIRECT_17,)
+        elif assets == DIRECT_78_ASSETS:
+            rules = (DIRECT_78,)
+        elif assets == DIRECT_74_ASSETS:
+            rules = (DIRECT_74,)
         else:
             continue
-        matches.append(dict(rule=rule, name=RULE_NAMES[rule], rooms=[index for index, _ in ports]))
+        for rule in rules:
+            matches.append(dict(rule=rule, name=RULE_NAMES[rule], rooms=[index for index, _ in ports]))
     return matches
 
 

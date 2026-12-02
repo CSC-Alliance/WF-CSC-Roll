@@ -191,8 +191,13 @@ def build(projection, seams, *, navigation_supplement=False, layout=None):
         g = element(inner,'g',data_band=band,data_level=level_for(band))
         for p in group.findall('path'):
             element(g,'path',d=p.get('d'),fill=color,data_room=p.get('data-room'))
+    pairs = {frozenset(rule['rooms']) for rule in layout['matches']} if landmarks is not None and not is_ur else set()
+    marked_seams = {str(edge['child']) for edge in seams['seams']
+                    if frozenset((edge['parent'], edge['child'])) in pairs}
     for old in original.find("g[@id='seam-markers']"):
-        element(inner,'circle',cx=old.get('cx'),cy=old.get('cy'),r=1.7,fill='#0e1624',stroke='#c2d8f0',stroke_width=.65)
+        pin = element(inner,'circle',cx=old.get('cx'),cy=old.get('cy'),r=1.7,fill='#0e1624',stroke='#c2d8f0',stroke_width=.65)
+        if old.get('data-seam') in marked_seams:
+            pin.set('data-matched-seam', '1')
     active_rules = set()
     if landmarks is not None:
         draw_room_markers(inner, projection['rooms'], landmarks, layout['matches'])

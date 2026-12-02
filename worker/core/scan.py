@@ -1,5 +1,6 @@
 """Conservative mission-window extraction from a completed local snapshot."""
 import codecs
+from heapq import merge
 from io import TextIOWrapper
 import re
 
@@ -88,7 +89,7 @@ def describe_window(node, mode, layouts, marker, ur_host=False):
     return row
 
 
-def scan_windows(lines, *, archive, diagnostics=False, strict_mode=False):
+def scan_windows(lines, *, archive, diagnostics=False, strict_mode=False, numbered=False):
     # No identity/seed is inherited from an ended mission. Each Cached marker
     # starts an identity window; do not combine two different layouts in it.
     node = mode = None
@@ -107,7 +108,7 @@ def scan_windows(lines, *, archive, diagnostics=False, strict_mode=False):
                 row['host_launch_seen'] = True
         return row
 
-    for line_number, line in enumerate(lines, 1):
+    for line_number, line in (lines if numbered else enumerate(lines, 1)):
         if not line.endswith('\n') or len(line) > MAX_LINE:
             continue
         line = line.rstrip('\r\n')
@@ -205,8 +206,69 @@ def stream_windows(stream, *, archive, cancelled=None, diagnostics=False, strict
         text.detach()
 
 
+
+_LIVE_LITERALS = (b'Game successfully connected to:', b'SS_STARTED to SS_ENDING',
+                  b'TopMenu.lua: Abort', b'Cached mission name=',
+                  b'SyncAutoPopulatedConsumables for mission ', b'/Lotus/Levels/Proc/')
+
+
+def _positions(block, token):
+    offset = block.find(token)
+    while offset >= 0:
+        yield offset
+        offset = block.find(token, offset + len(token))
+
+
+_BARE_CR = re.compile(rb'\r(?!\n)')
+
+
+class _UseTextScanner(Exception):
+    pass
+
+
+def _live_utf8_lines(stream, cancelled):
+    """Yield grammar candidates with original physical line numbers from an LF/CRLF snapshot."""
+    total = 0
+    while block := stream.read(1024 * 1024):
+        check_cancelled(cancelled)
+        if not block.endswith(b'\n'):
+            block += stream.readline(MAX_LINE * 4 + 4)
+            if not block.endswith(b'\n') and len(block) >= 1024 * 1024:
+                raise _UseTextScanner
+        if b'\r' in block and _BARE_CR.search(block):
+            raise _UseTextScanner
+        cursor = 0
+        for hit in merge(*(_positions(block, token) for token in _LIVE_LITERALS)):
+            if hit < cursor:
+                continue
+            start = block.rfind(b'\n', cursor, hit) + 1
+            start = max(start, cursor)
+            end = block.find(b'\n', hit)
+            if end < 0:
+                break  # Unterminated final line is never parsed.
+            total += block.count(b'\n', cursor, start)
+            line = block[start:end + 1]
+            if len(line) <= MAX_LINE * 4 + 3:
+                codec = 'utf-8-sig' if total == 0 else 'utf-8'
+                if line.endswith(b'\r\n'):
+                    line = line[:-2] + b'\n'
+                text = line.decode(codec, errors='replace')
+                if len(text) <= MAX_LINE:
+                    yield total + 1, text
+            total += 1
+            cursor = end + 1
+        total += block.count(b'\n', cursor)
+
 def snapshot_windows(path, *, archive, cancelled=None, diagnostics=False, strict_mode=False):
     with path.open('rb') as stream:
+        if not archive and not stream.peek(3).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            try:
+                row, = scan_windows(_live_utf8_lines(stream, cancelled), archive=False, numbered=True)
+            except _UseTextScanner:
+                stream.seek(0)
+            else:
+                yield row
+                return
         yield from stream_windows(stream, archive=archive, cancelled=cancelled, diagnostics=diagnostics, strict_mode=strict_mode)
 
 

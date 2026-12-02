@@ -106,7 +106,7 @@ def purge_expired_snapshots(*, now=None, max_age=24 * 60 * 60):
 
 
 @contextmanager
-def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, classify=None):
+def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, classify=None, reuse_prefix=False):
     """Yield a poller for an explicit source; enter only after user opt-in.
 
     Call poll synchronously inside the context; do not retain the poller after
@@ -150,6 +150,7 @@ def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, clas
         _clear_slots(directory)
         try:
             yield SnapshotPoller(source, directory, assess, cancelled=cancelled,
-                                 raise_errors=raise_errors, source_stat=local_stat, classify=classify)
+                                 raise_errors=raise_errors, source_stat=local_stat, classify=classify,
+                                 reuse_prefix=reuse_prefix)
         finally:
             _clear_slots(directory)

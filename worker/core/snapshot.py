@@ -6,8 +6,13 @@ from io import RawIOBase
 import os
 from pathlib import Path
 import stat
+from shutil import disk_usage
 from threading import Lock
 from time import monotonic
+
+
+# Leave headroom on the TEMP volume. Actual write errors still handle races and quotas.
+TEMP_RESERVE_BYTES = 64 * 1024**2
 
 
 def fingerprint(info):
@@ -77,8 +82,9 @@ class SnapshotReader(RawIOBase):
     def __init__(self, source, size, previous, cancelled):
         super().__init__()
         self.source, self.remaining, self.cancelled = source, size, cancelled
-        self.digest, self.prefix = sha256(), sha256()
+        self.digest = sha256()
         self.prefix_left = previous[0][2] if previous else 0
+        self.prefix = self.digest.digest() if self.prefix_left == 0 else None
 
     def readable(self):
         return True
@@ -91,22 +97,26 @@ class SnapshotReader(RawIOBase):
         count = self.source.readinto(data)
         if not count:
             raise OSError('Source truncated')
-        self.digest.update(data[:count])
-        if self.prefix_left:
-            length = min(self.prefix_left, count)
-            self.prefix.update(data[:length])
-            self.prefix_left -= length
+        if self.prefix_left and self.prefix_left <= count:
+            length = self.prefix_left
+            self.digest.update(data[:length])
+            self.prefix = self.digest.digest()
+            self.prefix_left = 0
+            self.digest.update(data[length:count])
+        else:
+            self.digest.update(data[:count])
+            self.prefix_left = max(0, self.prefix_left - count)
         self.remaining -= count
         return count
 
     def continuous(self, key, previous):
         return (previous is not None and key[:2] == previous[0][:2]
-                and self.prefix_left == 0 and self.prefix.digest() == previous[1])
+                and self.prefix_left == 0 and self.prefix == previous[1])
 
 
 class SnapshotPoller:
     def __init__(self, source, cache, assess, *, clock=monotonic, cancelled=None, raise_errors=False,
-                 source_stat=None, classify=None):
+                 source_stat=None, classify=None, reuse_prefix=False):
         self.source = Path(source).absolute()
         self.cache = Path(cache).resolve(strict=True)
         self.snapshot = self.cache / 'snapshot.log'
@@ -116,8 +126,45 @@ class SnapshotPoller:
         self.assess, self.clock = assess, clock
         self.cancelled, self.raise_errors = cancelled, raise_errors
         self.source_stat = source_stat or Path.stat
-        self.classify = classify
+        self.classify, self.reuse_prefix = classify, reuse_prefix
+        self._snapshot_key = None
         self._lock, self._next, self._previous = Lock(), float('-inf'), None
+
+    def _require_temp_space(self, extra_bytes):
+        if extra_bytes and disk_usage(self.cache).free < extra_bytes + TEMP_RESERVE_BYTES:
+            raise OSError(errno.ENOSPC, 'Insufficient space for the complete TEMP snapshot')
+
+    def _slot_key(self):
+        try:
+            info = self.snapshot.lstat()
+        except FileNotFoundError:
+            return None
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return None
+        return fingerprint(info)
+
+    def _append_and_assess(self, cancelled):
+        # Only used with the TEMP session lease held. The staging slot already
+        # contains the checked suffix. A failed assessment restores the old slot.
+        if self._slot_key() != self._snapshot_key:
+            raise OSError('Snapshot changed before append')
+        with self.snapshot.open('r+b') as target, self.pending.open('rb') as suffix:
+            if fingerprint(os.fstat(target.fileno())) != self._snapshot_key:
+                raise OSError('Snapshot changed before append')
+            start = target.seek(0, os.SEEK_END)
+            try:
+                while data := suffix.read(1024**2):
+                    check_cancelled(cancelled)
+                    target.write(data)
+                target.flush()
+                result = self.assess(self.snapshot)
+                check_cancelled(cancelled)
+                return result
+            except BaseException:
+                target.truncate(start)
+                target.flush()
+                raise
 
     @property
     def verified_sha256(self):
@@ -139,28 +186,48 @@ class SnapshotPoller:
                 raise ValueError('Source is not a regular file')
             key = fingerprint(info)
             previous = self._previous
-            with (_open_source(self.source) as source,
-                  SnapshotReader(source, info.st_size, previous, self.cancelled) as reader):
+            reuse = bool(self.reuse_prefix and previous and self._snapshot_key
+                         and key[:2] == previous[0][:2] and key[2] >= previous[0][2]
+                         and self._slot_key() == self._snapshot_key)
+            block = memoryview(bytearray(4 * 1024**2))
+            with _open_source(self.source) as source:
                 opened = os.fstat(source.fileno())
                 if not stat.S_ISREG(opened.st_mode) or fingerprint(opened) != key:
                     raise OSError('Source changed before copy')
                 category = self.classify(opened) if self.classify else None
-                with self.pending.open('xb') as output:
-                    owned = True
-                    while block := reader.read(1024**2):
-                        output.write(block)
+                reader = SnapshotReader(source, info.st_size, previous, self.cancelled)
+                if reuse:
+                    # Hash actual source bytes, including when timestamps are identical.
+                    while reader.prefix_left:
+                        reader.readinto(block[:reader.prefix_left])
+                    if not reader.continuous(key, previous):
+                        reuse = False
+                        source.seek(0)
+                        reader = SnapshotReader(source, info.st_size, previous, self.cancelled)
+                if not reuse or reader.remaining:
+                    # A suffix occupies the staging slot and the final slot briefly.
+                    self._require_temp_space(reader.remaining * (2 if reuse else 1))
+                    with self.pending.open('xb') as output:
+                        owned = True
+                        while count := reader.readinto(block):
+                            output.write(block[:count])
                 if fingerprint(os.fstat(source.fileno())) != key or fingerprint(self.source_stat(self.source)) != key:
                     raise OSError('Source changed during copy')
                 content = reader.digest.digest()
                 continuous = reader.continuous(key, previous)
             check_cancelled(self.cancelled)
-            if continuous and key[2] == previous[0][2]:
+            if continuous and key[2] == previous[0][2] and (reuse or not self.reuse_prefix):
                 self._previous = (key, content)
                 return {'status': 'unchanged'}
-            result = self.assess(self.pending)
-            check_cancelled(self.cancelled)
-            os.replace(self.pending, self.snapshot)
-            owned = False
+            if reuse:
+                result = self._append_and_assess(self.cancelled)
+            else:
+                result = self.assess(self.pending)
+                check_cancelled(self.cancelled)
+                os.replace(self.pending, self.snapshot)
+                owned = False
+            if self.reuse_prefix:
+                self._snapshot_key = self._slot_key()
             self._previous = (key, content)
             reset = not continuous
             update = {'status': 'updated', 'result': result}

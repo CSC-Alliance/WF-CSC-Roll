@@ -136,7 +136,7 @@ def room_marker(node):
             "circles": [circle(shape) for shape in node[2 if matched else 1:-1]], "label": text(node[-1])}
     if role == "tile":
         data["tile"] = n(node, "data-tile")
-        expect(data["tile"] in {1, 7, 8} and str(data["tile"]) == data["label"]["value"], "无效的板块编号")
+        expect(data["tile"] in {1, 4, 7, 8} and str(data["tile"]) == data["label"]["value"], "无效的板块编号")
     else:
         expect("data-tile" not in node.attrib, "出生房或撤离房不应包含板块编号")
     return data
@@ -196,7 +196,11 @@ def extract(sample, template):
             bands.append(band(child))
         elif tag == "circle":
             expect(not markers, "接缝应绘制在标记下方")
-            seams.append(circle(child))
+            seam = circle(child, "data-matched-seam")
+            if "data-matched-seam" in child.attrib:
+                expect(sample == "live" and child.get("data-matched-seam") == "1", "无效的接缝命中标记")
+                seam["matched"] = True
+            seams.append(seam)
         elif tag == "g" and evidence is not None:
             markers.append(room_marker(child))
         elif tag == "g" and "data-highlight" in child.attrib:
