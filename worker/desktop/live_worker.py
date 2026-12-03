@@ -19,7 +19,7 @@ from xml.etree.ElementTree import ParseError
 # Python's isolated mode (-I) omits the entry script's directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.engine import ASSETS, DIRECT_17, DIRECT_74, DIRECT_78, VERTICAL_17, Engine
+from core.engine import ASSETS, DIRECT_17, DIRECT_74, DIRECT_78, UPPER_78, VERTICAL_17, Engine
 from core.snapshot import ScanCancelled, is_disk_full
 from core.temp_snapshot import local_path, local_stat, purge_expired_snapshots, temp_log_session
 from core.updates import LayoutUpdates
@@ -28,7 +28,7 @@ from desktop.prepare_native_maps import extract
 from research_kappa_replay import assemble_layout
 
 
-RULES = (VERTICAL_17, DIRECT_78, DIRECT_17, DIRECT_74)
+RULES = (VERTICAL_17, UPPER_78, DIRECT_78, DIRECT_17, DIRECT_74)
 # Reviewed Galleon coverage for the Ur archive path. Ordinary Kappa retains
 # its existing schema/catalog compatibility checks.
 UR_ASSET_DIGESTS = (

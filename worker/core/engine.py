@@ -20,11 +20,15 @@ SIGNATURE = frozenset((asset, port) for asset, port, _ in ENDS)
 DIRECT_17 = 'galleon.direct_17'
 DIRECT_74 = 'galleon.direct_74'
 DIRECT_78 = 'galleon.direct_78'
+UPPER_78 = 'galleon.upper_78'
 RULE_NAMES = {VERTICAL_17: '【Kappa：竖开17】', DIRECT_17: '【Kappa：任意壹柒】', DIRECT_74: '【Kappa：任意柒肆】',
-              DIRECT_78: '【Kappa：任意78】'}
+              DIRECT_78: '【Kappa：任意78】', UPPER_78: '【Kappa：上开柒捌】'}
 DIRECT_17_ASSETS = frozenset(asset for asset, _, _ in ENDS)
 EIGHT = '/Lotus/Levels/GrineerGalleon/GrnIntermediateEight'
 FOUR = '/Lotus/Levels/GrineerGalleon/GrnIntermediateFour'
+# Last settled Kappa reference round: same local ports, independent of tree direction.
+UPPER_78_ENDS = ((ENDS[1][0], 1, 'GrnPortal6x4m0'), (EIGHT, 2, 'GrnPortal6x4m1'))
+UPPER_78_SIGNATURE = frozenset((asset, port) for asset, port, _ in UPPER_78_ENDS)
 DIRECT_74_ASSETS = frozenset((ENDS[1][0], FOUR))
 DIRECT_78_ASSETS = frozenset((ENDS[1][0], EIGHT))
 NUMBERED_TILES = {ENDS[0][0]: 1, FOUR: 4, ENDS[1][0]: 7, EIGHT: 8}
@@ -67,7 +71,7 @@ def identify_presets(nodes):
         if assets == DIRECT_17_ASSETS:
             rules = (VERTICAL_17, DIRECT_17) if signature == SIGNATURE else (DIRECT_17,)
         elif assets == DIRECT_78_ASSETS:
-            rules = (DIRECT_78,)
+            rules = (UPPER_78, DIRECT_78) if signature == UPPER_78_SIGNATURE else (DIRECT_78,)
         elif assets == DIRECT_74_ASSETS:
             rules = (DIRECT_74,)
         else:
@@ -87,7 +91,7 @@ class Engine:
         self.spawn_assets = frozenset(entry['asset'] for entry in self.table['spawns'])
         self.descriptors = {d['path'].removesuffix('.level'): d
                             for d in catalog['candidate_spawn'] + catalog['candidate_tiles']}
-        for asset, port, name in ENDS:
+        for asset, port, name in (*ENDS, *UPPER_78_ENDS):
             if self.descriptors[asset]['portal_details'][port]['name'] != name:
                 raise ValueError('Verified preset portal identity changed')
 
