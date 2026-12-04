@@ -17,18 +17,20 @@ from time import monotonic
 from xml.etree.ElementTree import ParseError
 
 # Python's isolated mode (-I) omits the entry script's directory from sys.path.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+WORKER_ROOT = Path(__file__).absolute().parents[1]
+PORTABLE_ROOT = WORKER_ROOT.parent if WORKER_ROOT.name == 'worker' else None
+sys.path.insert(0, str(WORKER_ROOT))
 
-from core.engine import ASSETS, DIRECT_17, DIRECT_74, DIRECT_78, UPPER_78, VERTICAL_17, Engine
+from core.engine import ASSETS, DIRECT_17, SPECIFIED_74, DIRECT_78, UPPER_78, VERTICAL_17, Engine
+from core.live_capture import LiveCapture
 from core.snapshot import ScanCancelled, is_disk_full
-from core.temp_snapshot import local_path, local_stat, purge_expired_snapshots, temp_log_session
-from core.updates import LayoutUpdates
+from core.temp_snapshot import local_path, local_stat, purge_expired_snapshots, temp_log_session, standard_worker_process
 from desktop.mesh_detail_runtime import scene_placements
 from desktop.prepare_native_maps import extract
 from research_kappa_replay import assemble_layout
 
 
-RULES = (VERTICAL_17, UPPER_78, DIRECT_78, DIRECT_17, DIRECT_74)
+RULES = (VERTICAL_17, UPPER_78, DIRECT_78, DIRECT_17, SPECIFIED_74)
 # Reviewed Galleon coverage for the Ur archive path. Ordinary Kappa retains
 # its existing schema/catalog compatibility checks.
 UR_ASSET_DIGESTS = (
@@ -46,18 +48,6 @@ WAIT_REASONS = frozenset((
 class WorkerArguments(argparse.ArgumentParser):
     def error(self, _message):
         raise ValueError
-
-
-class ObservedPoller:
-    """Keep the snapshot outcome when LayoutUpdates has no event to publish."""
-
-    def __init__(self, poller):
-        self.poller = poller
-        self.outcome = None
-
-    def poll(self):
-        self.outcome = self.poller.poll()
-        return self.outcome
 
 
 def default_source():
@@ -132,54 +122,138 @@ def render_map(layout, collision, navigation):
             'matched_rules': [rule for rule in RULES if rule in matched]}
 
 
-def next_event(updates, observed, collision, navigation, *, on_decision=None):
-    event = updates.poll(enabled_rules=RULES)
-    outcome = observed.outcome
-    if outcome['status'] in ('snapshot_error', 'disk_full'):
-        return state('error', outcome['status'])
-    if event and event['event'] == 'layout_updated':
-        if on_decision is not None:
-            matched = {m['rule'] for m in event['layout']['matches']}
-            on_decision({'event': 'decision', 'matched_rules': [r for r in RULES if r in matched]})
-        try:
-            result = render_map(event['layout'], collision, navigation)
-            result['source_category'] = outcome['source_category']
-            return result
-        except Exception:
-            # Projection/asset failures are local to this layout. In particular,
-            # do not forward an alert if no corresponding scene is available.
-            return state('error', 'map_error')
-    if outcome['status'] == 'updated':
-        reason = outcome['result']['status']
-        if reason in WAIT_REASONS:
-            return state('inactive' if event else 'waiting', reason)
-    return None
+LIVE_POLL_INTERVAL = 0.5
+LIVE_SNAPSHOT_ERRORS = frozenset(('source_busy', 'source_missing', 'source_denied', 'snapshot_error', 'disk_full'))
 
 
 def emit(event):
     print(json.dumps(event, ensure_ascii=False, allow_nan=False, separators=(',', ':')), flush=True)
 
 
-def watch(poller, args, stopped):
-    observed = ObservedPoller(poller)
-    updates = LayoutUpdates(observed)
-    last_status = None
+def watch(source, classify, engine, args, stopped):
+    capture = LiveCapture(source, classify=classify, cancelled=stopped.is_set,
+                          poll_interval=LIVE_POLL_INTERVAL)
+    checkpoint = last_key = last_status = None
+    current = {'status': 'waiting_for_identity'}
+    generation = 0
+    observed_generation = None
+    catchup_end = None
+    rewind = False
+
+    def report_status(event, reason):
+        nonlocal last_status
+        value = (event, reason)
+        if value != last_status:
+            emit(state(event, reason))
+            last_status = value
+
+    def report_map(layout, source_category):
+        nonlocal last_key, last_status
+        if layout['status'] != 'topology_ready' or stopped.is_set():
+            return False
+        key = (generation, layout['anchor'], layout['mission_marker'])
+        if last_key is not None and key <= last_key:
+            return False
+        last_key = key
+        round_id = ':'.join(str(part) for part in key)
+        matched = {match['rule'] for match in layout['matches']}
+        emit({'event': 'decision', 'round_id': round_id,
+              'matched_rules': [rule for rule in RULES if rule in matched]})
+        try:
+            result = render_map(layout, args.collision, args.navigation)
+        except Exception:
+            if not stopped.is_set():
+                report_status('error', 'map_error')
+            return False
+        if stopped.is_set():
+            return False
+        result['source_category'] = source_category
+        result['round_id'] = round_id
+        emit(result)
+        last_status = None
+        return True
+
     if not stopped.is_set():
         emit({'event': 'ready'})
     while not stopped.is_set():
-        earliest_next = monotonic() + 1.0
-        event = next_event(updates, observed, args.collision, args.navigation,
-                           on_decision=lambda decision: None if stopped.is_set() else emit(decision))
-        if event and not stopped.is_set():
-            if event['event'] == 'map':
-                emit(event)
-                last_status = None
+        earliest_next = monotonic() + LIVE_POLL_INTERVAL
+        window = capture.poll(from_start=rewind)
+        if stopped.is_set():
+            break
+        if window.status in ('ok', 'unchanged') and window.generation is not observed_generation:
+            had_source = observed_generation is not None
+            observed_generation = window.generation
+            generation += 1
+            checkpoint = last_key = catchup_end = None
+            current = {'status': 'waiting_for_identity'}
+            rewind = False
+            if had_source:
+                emit(state('source_reset', 'source_generation_changed'))
+            if window.status == 'unchanged':
+                report_status('waiting', current['status'])
+        if window.status in LIVE_SNAPSHOT_ERRORS:
+            report_status('error', window.status)
+        elif window.status == 'ok':
+            rows = []
+
+            def collect(event):
+                row = event['closed']
+                if row is not None and row['status'] == 'identified':
+                    rows.append(row)
+
+            former = None if window.reset else checkpoint
+            frontier = catchup_end  # Cleared above whenever the verified source generation changes.
+            try:
+                if frontier is not None:
+                    # Freeze the historical cutoff at the first observation. New seed lines
+                    # appended during recovery must not be treated as historical replay.
+                    count = min(len(window.data), max(0, frontier - window.start))
+                    candidate, latest = engine.assess_live_bytes(
+                        window.data[:count], start=window.start, prefix=window.prefix,
+                        checkpoint=former, cancelled=stopped.is_set)
+                    if candidate is not None and count < len(window.data):
+                        candidate, latest = engine.assess_live_bytes(
+                            window.data[count:], start=window.start + count, checkpoint=candidate,
+                            on_event=collect, cancelled=stopped.is_set)
+                else:
+                    # A verified new file captured from byte zero is not historical to this
+                    # monitor. Preserve closed rounds in its first batch as well as the latest.
+                    replay = generation > 1 and former is None and window.start == 0
+                    candidate, latest = engine.assess_live_bytes(
+                        window.data, start=window.start, prefix=window.prefix, checkpoint=former,
+                        on_event=collect, cancelled=stopped.is_set, replay=replay)
+            except (OSError, ValueError):
+                report_status('error', 'snapshot_error')
             else:
-                status = (event['event'], event['reason'])
-                if (status != last_status
-                        and not (status[0] == 'waiting' and last_status == ('inactive', status[1]))):
-                    emit(event)
-                    last_status = status
+                if candidate is None:
+                    # Keep the old map and process BOF at the same rate, without replaying old alerts.
+                    rewind = True
+                    catchup_end = window.observed_end
+                    report_status('waiting', 'waiting_for_identity')
+                elif not stopped.is_set():
+                    capture.commit(window)
+                    rewind = False
+                    checkpoint, current = candidate, latest
+                    catchup_end = frontier if frontier is not None and window.end < frontier else None
+                    if catchup_end is None:
+                        recovering = last_status is not None and last_status[1] in LIVE_SNAPSHOT_ERRORS
+                        rendered = False
+                        for row in rows:
+                            if stopped.is_set():
+                                break
+                            rendered |= report_map(engine.assess_record(row), window.source_category)
+                        if not stopped.is_set():
+                            rendered |= report_map(current, window.source_category)
+                            reason = current['status']
+                            if reason in WAIT_REASONS:
+                                report_status('inactive' if rendered or last_key is not None else 'waiting', reason)
+                            elif recovering and not rendered and last_status is not None and last_status[1] in LIVE_SNAPSHOT_ERRORS:
+                                report_status('recovered', 'source_readable')
+        elif window.status == 'unchanged' and last_status is not None and last_status[1] in LIVE_SNAPSHOT_ERRORS:
+            if current['status'] in WAIT_REASONS:
+                report_status('inactive' if last_key is not None else 'waiting', current['status'])
+            else:
+                report_status('recovered', 'source_readable')
         stopped.wait(max(0.0, earliest_next - monotonic()))
 
 
@@ -221,7 +295,7 @@ def archive(source, default, engine, args, stopped, *, research=None):
     try:
         classify = partial(source_category, default, source)
         with temp_log_session(source, lambda _: None, cancelled=stopped.is_set,
-                              raise_errors=True, classify=classify) as poller:
+                              raise_errors=True, classify=classify, portable_root=PORTABLE_ROOT) as poller:
             outcome = poller.poll()
             if stopped.is_set() or outcome['status'] == 'cancelled':
                 return
@@ -325,17 +399,17 @@ def run(args, engine, *, research=None):
     if once:
         return archive(source, default, engine, args, stopped, research=research)
 
-    # 'direct' remains a CLI spelling only. Both watches assess TEMP copies.
-    assess = partial(engine.assess, cancelled=stopped.is_set)
-    classify = partial(source_category, default, source)
-    with temp_log_session(source, assess, cancelled=stopped.is_set, classify=classify, reuse_prefix=True) as poller:
-        watch(poller, args, stopped)
+    # The source is never parsed; the live scanner only receives checked in-memory bytes.
+    watch(source, partial(source_category, default, source), engine, args, stopped)
 
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8', newline='\n')
+    if not standard_worker_process():
+        emit(state('error', 'permissions_error'))
+        return 1
     if sys.argv[1:] == ['--purge-expired-snapshots']:
-        purge_expired_snapshots()
+        purge_expired_snapshots(portable_root=PORTABLE_ROOT)
         return 0
     parser = WorkerArguments(add_help=False, allow_abbrev=False)
     parser.add_argument('--mode', choices=('default', 'direct', 'once'), default='default')

@@ -13,6 +13,39 @@ _LEASE_NAME = 'session.lock'
 _SLOT_NAMES = ('snapshot.log', 'snapshot.pending')
 
 
+def standard_worker_process():
+    """Check the primary Windows process token before accepting a filesystem job."""
+    if os.name != 'nt':
+        return True  # Offline tests also run on non-Windows hosts.
+    try:
+        from ctypes import POINTER, WinDLL, byref, sizeof, wintypes
+
+        kernel = WinDLL('kernel32.dll', winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        token_api = WinDLL('advapi32.dll', winmode=0x800)
+        current = kernel.GetCurrentProcess
+        current.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        open_token = token_api.OpenProcessToken
+        open_token.argtypes = (wintypes.HANDLE, wintypes.DWORD, POINTER(wintypes.HANDLE))
+        open_token.restype = wintypes.BOOL
+        token_info = token_api.GetTokenInformation
+        token_info.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, POINTER(wintypes.DWORD))
+        token_info.restype = wintypes.BOOL
+        token = wintypes.HANDLE()
+        if not open_token(current(), 0x0008, byref(token)):  # TOKEN_QUERY
+            return False
+        try:
+            elevated, length = wintypes.DWORD(), wintypes.DWORD()
+            return bool(token_info(token, 20, byref(elevated), sizeof(elevated), byref(length))  # TokenElevation
+                        and length.value == sizeof(elevated) and elevated.value == 0)
+        finally:
+            close(token)
+    except (OSError, ImportError, AttributeError):
+        return False
+
+
 def local_path(path):
     """Accept absolute paths on local Windows drive letters only."""
     path = Path(path)
@@ -73,17 +106,32 @@ def _clear_slots(directory):
         path.unlink()
 
 
-def purge_expired_snapshots(*, now=None, max_age=24 * 60 * 60):
+def _cache_root(portable_root, *, create=False):
+    if portable_root is None:
+        value = os.environ.get('TEMP')
+        if not value or not Path(value).is_absolute():
+            raise ValueError('TEMP must name an absolute Windows directory')
+        return local_path(Path(value))
+    base = local_path(portable_root)
+    for name in ('data', 'cache'):
+        if not stat.S_ISDIR(local_stat(base).st_mode):
+            raise ValueError('Portable storage parent is not an ordinary local directory')
+        base /= name
+        if create:
+            base.mkdir(exist_ok=True)
+        if not stat.S_ISDIR(local_stat(base).st_mode):
+            raise ValueError('Portable storage is not an ordinary local directory')
+    return base
+
+
+def purge_expired_snapshots(*, now=None, max_age=24 * 60 * 60, portable_root=None):
     """Remove only inactive application slots older than max_age; preserve the lease."""
     if os.name != 'nt' or max_age <= 0:
         return 0
     import msvcrt
 
-    value = os.environ.get('TEMP')
-    if not value or not Path(value).is_absolute():
-        return 0
-    directory = local_path(Path(value)) / _CACHE_NAME
     try:
+        directory = _cache_root(portable_root) / _CACHE_NAME
         if not stat.S_ISDIR(local_stat(directory).st_mode):
             return 0
         lease = directory / _LEASE_NAME
@@ -106,7 +154,8 @@ def purge_expired_snapshots(*, now=None, max_age=24 * 60 * 60):
 
 
 @contextmanager
-def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, classify=None, reuse_prefix=False):
+def temp_log_session(source, assess=None, *, cancelled=None, raise_errors=False, classify=None,
+                     reuse_prefix=False, assess_verified=None, poll_interval=1.0, portable_root=None):
     """Yield a poller for an explicit source; enter only after user opt-in.
 
     Call poll synchronously inside the context; do not retain the poller after
@@ -119,21 +168,26 @@ def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, clas
         raise ValueError('The TEMP snapshot session is Windows-only')
     import msvcrt
 
-    value = os.environ.get('TEMP')
-    if not value or not Path(value).is_absolute():
-        raise ValueError('TEMP must name an absolute Windows directory')
-    root = local_path(Path(value))
+    root = _cache_root(portable_root, create=True)
     if not stat.S_ISDIR(local_stat(root).st_mode):
         raise ValueError('TEMP must be an ordinary local directory')
     directory = root / _CACHE_NAME
     source = local_path(Path(source).absolute())
-    if not stat.S_ISREG(local_stat(source).st_mode):
+    if assess_verified is None and not stat.S_ISREG(local_stat(source).st_mode):
         raise ValueError('Source is not a regular file')
     directory.mkdir(exist_ok=True)
     _check(directory, stat.S_ISDIR)
-    if (source.is_relative_to(directory)
-            or os.path.samestat(local_stat(source.parent), directory.lstat())):
+    if source.is_relative_to(directory):
         raise ValueError('Source must be outside the application snapshot directory')
+    try:
+        source_parent = local_stat(source.parent)
+    except (FileNotFoundError, PermissionError):
+        if assess_verified is None:
+            raise
+        # Each poll still validates every source component before opening it.
+    else:
+        if os.path.samestat(source_parent, directory.lstat()):
+            raise ValueError('Source must be outside the application snapshot directory')
     lease = directory / _LEASE_NAME
     if not _check(lease, stat.S_ISREG, optional=True) and _existing_slots(directory):
         # A cooperating first session creates its lease before either slot.
@@ -151,6 +205,6 @@ def temp_log_session(source, assess, *, cancelled=None, raise_errors=False, clas
         try:
             yield SnapshotPoller(source, directory, assess, cancelled=cancelled,
                                  raise_errors=raise_errors, source_stat=local_stat, classify=classify,
-                                 reuse_prefix=reuse_prefix)
+                                 reuse_prefix=reuse_prefix, assess_verified=assess_verified, poll_interval=poll_interval)
         finally:
             _clear_slots(directory)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .lp_topology import Bits, decode_graph, galleon_table, unpack
 from .placement import place
-from .scan import scan_snapshot, snapshot_windows, stream_windows
+from .scan import scan_live_bytes, scan_live_delta, scan_snapshot, snapshot_windows, stream_windows
 
 ASSETS = Path(__file__).resolve().parents[1] / 'assets'
 GALLEON = 'Grineer/GrineerGalleonDisruption'
@@ -18,10 +18,10 @@ ENDS = (
 )
 SIGNATURE = frozenset((asset, port) for asset, port, _ in ENDS)
 DIRECT_17 = 'galleon.direct_17'
-DIRECT_74 = 'galleon.direct_74'
+SPECIFIED_74 = 'galleon.specified_74'
 DIRECT_78 = 'galleon.direct_78'
 UPPER_78 = 'galleon.upper_78'
-RULE_NAMES = {VERTICAL_17: '【Kappa：竖开17】', DIRECT_17: '【Kappa：任意壹柒】', DIRECT_74: '【Kappa：任意柒肆】',
+RULE_NAMES = {VERTICAL_17: '【Kappa：竖开17】', DIRECT_17: '【Kappa：任意壹柒】', SPECIFIED_74: '【Kappa：指定柒肆】',
               DIRECT_78: '【Kappa：任意78】', UPPER_78: '【Kappa：上开柒捌】'}
 DIRECT_17_ASSETS = frozenset(asset for asset, _, _ in ENDS)
 EIGHT = '/Lotus/Levels/GrineerGalleon/GrnIntermediateEight'
@@ -29,7 +29,9 @@ FOUR = '/Lotus/Levels/GrineerGalleon/GrnIntermediateFour'
 # Last settled Kappa reference round: same local ports, independent of tree direction.
 UPPER_78_ENDS = ((ENDS[1][0], 1, 'GrnPortal6x4m0'), (EIGHT, 2, 'GrnPortal6x4m1'))
 UPPER_78_SIGNATURE = frozenset((asset, port) for asset, port, _ in UPPER_78_ENDS)
-DIRECT_74_ASSETS = frozenset((ENDS[1][0], FOUR))
+# The final reference round and its reverse agree on the same two local ports.
+SPECIFIED_74_ENDS = ((ENDS[1][0], 1, 'GrnPortal6x4m0'), (FOUR, 3, 'GrnPortal6x4m1'))
+SPECIFIED_74_SIGNATURE = frozenset((asset, port) for asset, port, _ in SPECIFIED_74_ENDS)
 DIRECT_78_ASSETS = frozenset((ENDS[1][0], EIGHT))
 NUMBERED_TILES = {ENDS[0][0]: 1, FOUR: 4, ENDS[1][0]: 7, EIGHT: 8}
 # The authored Galleon Disruption catalog lists these under Exits (group 4).
@@ -72,8 +74,8 @@ def identify_presets(nodes):
             rules = (VERTICAL_17, DIRECT_17) if signature == SIGNATURE else (DIRECT_17,)
         elif assets == DIRECT_78_ASSETS:
             rules = (UPPER_78, DIRECT_78) if signature == UPPER_78_SIGNATURE else (DIRECT_78,)
-        elif assets == DIRECT_74_ASSETS:
-            rules = (DIRECT_74,)
+        elif signature == SPECIFIED_74_SIGNATURE:
+            rules = (SPECIFIED_74,)
         else:
             continue
         for rule in rules:
@@ -91,7 +93,7 @@ class Engine:
         self.spawn_assets = frozenset(entry['asset'] for entry in self.table['spawns'])
         self.descriptors = {d['path'].removesuffix('.level'): d
                             for d in catalog['candidate_spawn'] + catalog['candidate_tiles']}
-        for asset, port, name in (*ENDS, *UPPER_78_ENDS):
+        for asset, port, name in (*ENDS, *UPPER_78_ENDS, *SPECIFIED_74_ENDS):
             if self.descriptors[asset]['portal_details'][port]['name'] != name:
                 raise ValueError('Verified preset portal identity changed')
 
@@ -101,6 +103,23 @@ class Engine:
     def assess_stream(self, stream, *, cancelled=None):
         row, = stream_windows(stream, archive=False, cancelled=cancelled)
         return self.assess_record(row)
+
+    def assess_increment(self, stream, *, limit, checkpoint=None, on_event=None, cancelled=None):
+        """Return a tentative live checkpoint and its final assessed row.
+
+        Events carry raw rows to avoid treating transient layouts as confirmed.
+        The caller should stage events until it has verified source continuity.
+        """
+        checkpoint, row = scan_live_delta(stream, limit=limit, checkpoint=checkpoint,
+                                          on_event=on_event, cancelled=cancelled)
+        return checkpoint, self.assess_record(row)
+
+    def assess_live_bytes(self, data: bytes, *, start=0, checkpoint=None, prefix=b'',
+                          on_event=None, cancelled=None, replay=False):
+        """Assess staged bytes; ``(None, None)`` requests incremental BOF replay."""
+        checkpoint, row = scan_live_bytes(data, start=start, checkpoint=checkpoint, prefix=prefix,
+                                          on_event=on_event, cancelled=cancelled, replay=replay)
+        return checkpoint, self.assess_record(row) if row is not None else None
 
     def collect_archive(self, snapshot, collect, *, cancelled=None, on_skipped=None):
         windows = snapshot_windows(snapshot, archive=True, cancelled=cancelled, diagnostics=on_skipped is not None)
@@ -144,6 +163,8 @@ class Engine:
             result = place(dict(graph, code=row['code']), self.descriptors)
         except (ValueError, KeyError, IndexError):
             return dict(identity, status='unverified_layout')
+        if not archive and 'anchor' in row:
+            identity['anchor'] = row['anchor']
         return dict(identity, status='topology_ready', rooms=result['nodes'],
                     mission_marker=row['mission_marker'], layout_code=row['code'],
                     suffix_bits=graph['suffix_bits'], matches=matches,

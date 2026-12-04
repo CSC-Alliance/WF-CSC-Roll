@@ -1,13 +1,14 @@
-WCR-Kappa 0.5.9 · Windows x64 自包含便携版 · 本地验收候选
+WCR-Kappa 0.6.9 · Windows x64 自包含便携版 · 本地验收候选
 
-完整解压 ZIP 到新目录，再双击 WCR-Kappa.exe。请保留同目录文件。
+完整解压 ZIP 到新目录，再用普通权限双击 WCR-Kappa.exe。请保留同目录文件。
 包内包含 .NET Desktop Runtime 10.0.11 和 CPython 3.14.7；无需预装 .NET、Python 或 WebView2。
-音频解码依赖 Windows Media Foundation；Windows N 可能需安装媒体功能包。
+提示音采用随包提供的离线解码器，不依赖 Windows Media Foundation、第三方播放器或 codec。格式以实际文件验证为准。
 这不是公开发行包，脚本不会联网下载或上传。处理或分享日志前请检查隐私内容。
 
 组件及来源状态
 - CPython：项目记录来源 https://www.python.org/ftp/python/3.14.7/python-3.14.7-embed-amd64.zip；本次只核验本地 ZIP 与已有 SHA-256 pin 一致，未重新核验上游发布页或签名。SHA-256: d297e5ff019966817ad8502465176139f2d3d840fa4ed84b13bed399a6ab1f15
 - .NET Desktop Runtime 与 NAudio：复用本地 NuGet 缓存，未独立核验缓存来源或签名；随包保留现有许可证及告知。WPF 第三方告知来自项目已有待复核本地副本，未独立核验其版本及完整性。
+- FFmpeg 8.1.4：独立进程按 LGPL 2.1 或更新版本提供，随包附对应源码、签名、适配器及构建脚本；详见 runtime/licenses/offline-audio/NOTICE.md。
 - Warframe / Kappa：地图、房间、导航和几何数据是游戏资料派生；本地项目记录部分源自 WF-MAP 的 Galleon 包。未独立核验完整来源链、游戏方许可或再分发授权；本工具非游戏官方产品。
 - assets/kappa-alert.aac：项目记录为用户提供的默认提示音；原创来源、权利归属和再分发授权未核实。
 - 文件 SHA-256 证明本地打包与解包内容一致，不证明来源、签名或分发授权。
