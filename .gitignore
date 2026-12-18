@@ -1,0 +1,17 @@
+# Portable runtime state, session history, and local imports
+/data/
+*.log
+*.log.*
+*.dmp
+*.sqlite
+*.sqlite3
+*.db
+
+# Local credentials and editor or interpreter state
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+__pycache__/
+*.py[cod]
