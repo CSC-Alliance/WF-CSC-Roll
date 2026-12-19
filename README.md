@@ -30,6 +30,8 @@ Room connectivity and rendered geometry are separate reconstruction outputs. A h
 
 Extract the complete distribution to a writable local directory on Windows x64 and start `WCR-Kappa.exe` as a standard user. The distribution includes the desktop and Python runtimes and relies on the accompanying files remaining alongside the executable. Select the default Warframe log or a local alternative in the workbench. The [operating guide](便携使用说明.md) documents the single-pass workflow, alert configuration, focus mode, annotations, and image export.
 
+The public build's user interface has undergone no visual refinement or optimization and may differ from CSC-Alliance's internal build, and CSC-Alliance has no obligation to keep this repository synchronized with internal development in real time.
+
 ## Data boundary and community maintenance
 
 The workbench reads the selected game log without modifying the original. Live analysis uses validated in-memory fragments. Single-pass snapshot files, local preferences, window state, custom audio, and mission history are runtime state under the distribution's local `data/` directory. They belong to the operator's installation. Public artifacts contain the distributable application, bundled reference geometry, and supporting components.
